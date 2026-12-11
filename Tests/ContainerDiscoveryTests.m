@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/fsgetpath.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdarg.h>
 
 static NSString *const mainPath = @"/private/var/mobile/Containers/Data/Application/11111111-1111-1111-1111-111111111111";
 static NSString *const clonePath = @"/private/var/mobile/Containers/Data/Application/22222222-2222-2222-2222-222222222222";
@@ -19,6 +22,7 @@ static NSArray *desktopIdentifiers;
 static NSArray *databaseApps;
 static NSString *queryPath;
 static NSString *inodePath;
+static NSString *directAccessPath;
 static uint64_t queryClass;
 static uint64_t queryFlags;
 static NSString *queryIdentifier;
@@ -105,6 +109,19 @@ static int testFsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t inode
     strlcpy(buffer, inodePath.UTF8String, size);
     return (int)strlen(buffer);
 }
+static int testOpen(const char *path, int flags, ...) {
+    if (directAccessPath && !strcmp(path, directAccessPath.fileSystemRepresentation)) {
+        return open(NSTemporaryDirectory().fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+    }
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = va_arg(arguments, int);
+        va_end(arguments);
+    }
+    return open(path, flags, mode);
+}
 
 #define NSClassFromString testClassFromString
 #define dlopen testDlopen
@@ -113,6 +130,7 @@ static int testFsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t inode
 #define lstat testLstat
 #define statfs(path, info) testStatfs(path, info)
 #define fsgetpath testFsgetpath
+#define open testOpen
 #include "../Sources/Core/WCSandbox.m"
 #undef NSClassFromString
 #undef dlopen
@@ -121,6 +139,7 @@ static int testFsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t inode
 #undef lstat
 #undef statfs
 #undef fsgetpath
+#undef open
 
 NSArray<WCLSApp *> *WCLaunchServicesApps(void) { databaseCalls++; return databaseApps ?: @[]; }
 int64_t worse_query(NSString *path, NSString *group, bool alt, bool create) { return -6; }
@@ -133,6 +152,7 @@ static void reset(void) {
     databaseApps = @[];
     queryPath = nil;
     inodePath = nil;
+    directAccessPath = nil;
     queryClass = 0;
     queryFlags = 0;
     queryIdentifier = nil;
@@ -228,6 +248,22 @@ int main(void) {
         reportMissing = YES;
         databaseApps = @[databaseApp];
         check(WCWeChatApps().count == 0, "deleted database records remain excluded");
+
+        reset();
+        directAccessPath = mainPath;
+        WCSetPreferredContainer(mainPath);
+        NSString *savedDiagnostic = nil;
+        apps = WCWeChatAppsWithDiagnostics(&savedDiagnostic);
+        if (apps.count != 1 || queryCreates || databaseCalls) fprintf(stderr, "%s\n", savedDiagnostic.UTF8String);
+        check(apps.count == 1 && [((WCWeChatApp *)apps.firstObject).containerPath isEqual:mainPath] && queryCreates == 0 && databaseCalls == 0,
+              "an accessible saved container is reused when application enumeration is unavailable");
+
+        reset();
+        queryPath = mainPath;
+        NSString *diagnostic = nil;
+        apps = WCWeChatAppsWithDiagnostics(&diagnostic);
+        check(apps.count == 1 && [diagnostic containsString:@"LaunchServices"] && [diagnostic containsString:@"只读容器查询 class 2"],
+              "diagnostics include the container-discovery attempts");
 
         printf("Failures: %d\n", failures);
         return failures ? 1 : 0;

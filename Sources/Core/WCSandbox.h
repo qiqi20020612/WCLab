@@ -54,6 +54,8 @@ NSString *WCAppGroupDiagnostics(void);
 
 /// 列出所有微信（含多开）。枚举失败时按主微信 Bundle ID 定点查询，再尝试数据库和有时限的 inode 反查。
 NSArray<WCWeChatApp *> *WCWeChatApps(void);
+/// 同时返回各条定位路径的结果，供自检和问题反馈使用。
+NSArray<WCWeChatApp *> *WCWeChatAppsWithDiagnostics(NSString *_Nullable *_Nullable diagnostic);
 
 /// 当前选中的微信容器（多开时用于固定操作对象）。
 void WCSetPreferredContainer(NSString *_Nullable path);

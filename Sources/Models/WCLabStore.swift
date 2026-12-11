@@ -3,6 +3,19 @@
 import Foundation
 import SwiftUI
 
+private struct EnvironmentSnapshot {
+    let group: String
+    let groupCandidates: [String]
+    let apps: [WeChatAppInfo]
+    let container: String?
+    let directories: [String]
+    let selectedAccount: String?
+    let grantMethod: String?
+    let canGrant: Bool
+    let cacheLocked: Bool
+    let hotStatus: WCLabHotUpdateStatus?
+}
+
 @MainActor
 final class WCLabStore: ObservableObject {
     /// 固定在 wclab 这个 Release，不跟 WCCC 的 latest 走。
@@ -252,80 +265,43 @@ final class WCLabStore: ObservableObject {
     // MARK: - 环境检测与自动定位
 
     func bootstrapEnvironment(showError: Bool = false) {
+        let savedPath = defaults.string(forKey: kContainerPath)
+        let savedAccount = defaults.string(forKey: kAccountPath)
         runTask(showsActivity: true) {
-            let group = WCResolvedAppGroup() ?? "无可用 App Group"
-
-            let apps = WCWeChatApps().map {
-                WeChatAppInfo(containerPath: $0.containerPath,
-                              bundleID: $0.bundleID,
-                              displayName: $0.displayName)
-            }
-
-            // 优先用上次选的；它没有账号时换一个有账号的，不停在没登录过的新微信上。
-            let savedPath = self.defaults.string(forKey: self.kContainerPath)
-            var chosen = apps.first { $0.containerPath == savedPath } ?? apps.first
-            var dirs: [String] = []
-            if let first = chosen {
-                dirs = WCExptDirectoriesInContainer(first.containerPath, nil)
-                if dirs.isEmpty {
-                    for app in apps where app != first {
-                        let found = WCExptDirectoriesInContainer(app.containerPath, nil)
-                        if !found.isEmpty {
-                            chosen = app
-                            dirs = found
-                            break
-                        }
-                    }
-                }
-            }
-            let container = chosen?.containerPath
-            WCSetPreferredContainer(container)
-
-            // 只对真实容器申请扩展：父目录不是注册容器，containermanagerd 不会签发 token。
-            var grantMethod: NSString?
-            var canGrant = false
-            if let container {
-                let handle = WCGrantAccess(container, &grantMethod)
-                if handle >= 0 {
-                    WCReleaseAccess(handle)
-                    canGrant = true
-                }
-            }
-
-            let hotStatus = container.map { WCLabHotUpdate.inspect(inContainer: $0) }
+            let environment = await Task.detached(priority: .userInitiated) {
+                Self.inspectEnvironment(savedContainer: savedPath, savedAccount: savedAccount)
+            }.value
+            let container = environment.container
+            let canGrant = environment.canGrant
+            let grantMethod = environment.grantMethod
 
             await MainActor.run {
-                self.appGroupName = group
-                self.appGroupCandidates = WCAppGroupCandidates()
-                self.wechatApps = apps
-                self.selectedContainerPath = chosen?.containerPath ?? container
+                self.appGroupName = environment.group
+                self.appGroupCandidates = environment.groupCandidates
+                self.wechatApps = environment.apps
+                self.selectedContainerPath = container
                 self.sandboxReady = canGrant
                 self.sandboxStatusText = container == nil ? "微信未定位" : (canGrant ? "已连接" : "授权失败")
                 self.containerPath = container
-                self.accounts = dirs.map(AccountSpace.init(path:))
-                let savedAccount = self.defaults.string(forKey: self.kAccountPath)
-                if let savedAccount, !savedAccount.isEmpty,
-                   self.accounts.contains(where: { $0.path == savedAccount }) {
-                    self.selectedAccountPath = savedAccount
-                } else {
-                    self.selectedAccountPath = nil   // 默认全部账号
-                }
-                if let hs = hotStatus { self.applyHotUpdate(hs) }
-                self.refreshCacheLockState()
+                self.accounts = environment.directories.map(AccountSpace.init(path:))
+                self.selectedAccountPath = environment.selectedAccount
+                self.cacheLocked = environment.cacheLocked
+                if let hs = environment.hotStatus { self.applyHotUpdate(hs) }
+                if canGrant, let container { self.defaults.set(container, forKey: self.kContainerPath) }
                 self.appendLog("环境检测 v\(self.appVersion)：\(self.sandboxStatusText)，微信容器\(container == nil ? "未定位" : "已定位")，找到 \(self.accounts.count) 个账号目录")
-                for app in apps {
+                for app in environment.apps {
                     self.appendLog("微信：\(app.bundleID.isEmpty ? "Bundle ID 未知" : app.bundleID) → \(app.uuid)")
                 }
                 if container == nil {
                     self.appendLog("微信容器定位失败，尚未执行微信容器授权检查。")
                 } else if !canGrant {
-                    self.appendLog("容器授权失败：\(grantMethod as String? ?? "未知原因")")
+                    self.appendLog("容器授权失败：\(grantMethod ?? "未知原因")")
                 }
                 if showError && !canGrant {
                     if container == nil {
-                        self.message = "未能定位微信数据容器。请确认已安装并登录微信，再运行 App Group 自检查看定位结果。"
+                        self.message = "未能定位微信数据容器。可在首页粘贴旧版日志中的微信容器路径，再点击添加这个目录。"
                     } else {
-                        self.message = "微信容器已定位，但访问授权失败（\(grantMethod as String? ?? "未知原因")）。"
+                        self.message = "微信容器已定位，但访问授权失败（\(grantMethod ?? "未知原因")）。"
                     }
                 }
             }
@@ -334,6 +310,50 @@ final class WCLabStore: ObservableObject {
                 await self.reloadActiveSnapshotAsync(dir: dir)
             }
         }
+    }
+
+    /// 所有容器定位、授权和目录扫描都在调用方创建的后台任务中执行。
+    private nonisolated static func inspectEnvironment(savedContainer: String?, savedAccount: String?) -> EnvironmentSnapshot {
+        WCSetPreferredContainer(savedContainer)
+        let group = WCResolvedAppGroup() ?? "无可用 App Group"
+        let apps = WCWeChatApps().map {
+            WeChatAppInfo(containerPath: $0.containerPath, bundleID: $0.bundleID, displayName: $0.displayName)
+        }
+        var chosen = apps.first { $0.containerPath == savedContainer } ?? apps.first
+        var directories: [String] = []
+        if let first = chosen {
+            directories = WCExptDirectoriesInContainer(first.containerPath, nil)
+            if directories.isEmpty {
+                for app in apps where app != first {
+                    let found = WCExptDirectoriesInContainer(app.containerPath, nil)
+                    if !found.isEmpty {
+                        chosen = app
+                        directories = found
+                        break
+                    }
+                }
+            }
+        }
+        let container = chosen?.containerPath
+        WCSetPreferredContainer(container)
+        var method: NSString?
+        var canGrant = false
+        if let container {
+            let handle = WCGrantAccess(container, &method)
+            if handle >= 0 {
+                WCReleaseAccess(handle)
+                canGrant = true
+            }
+        }
+        let selectedAccount = savedAccount.flatMap { directories.contains($0) ? $0 : nil }
+        let displayDirectory = selectedAccount ?? directories.first
+        return EnvironmentSnapshot(
+            group: group, groupCandidates: WCAppGroupCandidates(), apps: apps,
+            container: container, directories: directories, selectedAccount: selectedAccount,
+            grantMethod: method as String?, canGrant: canGrant,
+            cacheLocked: displayDirectory.map { WCCacheFilesLocked($0) } ?? false,
+            hotStatus: container.map { WCLabHotUpdate.inspect(inContainer: $0) }
+        )
     }
 
     /// path 传 nil 表示「全部账号」。
@@ -387,8 +407,20 @@ final class WCLabStore: ObservableObject {
 
     /// 手动添加一个实验目录（自动查找没命中时的兜底）。
     func addManualAccount(_ rawPath: String) {
-        let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isBusy else { return }
+        var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return }
+        path = (path as NSString).standardizingPath
+        if path.hasPrefix("/var/") { path = "/private" + path }
+        let parent = (path as NSString).deletingLastPathComponent
+        if parent == "/private/var/mobile/Containers/Data/Application",
+           UUID(uuidString: (path as NSString).lastPathComponent) != nil {
+            defaults.set(path, forKey: kContainerPath)
+            WCSetPreferredContainer(path)
+            appendLog("已指定微信容器：\(path)")
+            bootstrapEnvironment(showError: true)
+            return
+        }
         runTask {
             var method: NSString?
             let handle = WCGrantAccess(path, &method)
@@ -482,7 +514,9 @@ final class WCLabStore: ObservableObject {
     }
 
     private func reloadActiveSnapshotAsync(dir: String, refreshBackupList: Bool = true) async {
-        let snap = WCLabExptEngine.readAll(inDirectory: dir)
+        let snap = await Task.detached(priority: .userInitiated) {
+            WCLabExptEngine.readAll(inDirectory: dir)
+        }.value
         let mapped: [ExptKeyRecord] = snap.entries.map {
             ExptKeyRecord(key: $0.key, value: $0.value, exptId: $0.exptId, isLabManaged: $0.isLabManaged)
         }
@@ -497,7 +531,9 @@ final class WCLabStore: ObservableObject {
             }
             if refreshBackupList { self.refreshBackups() }
         }
-        let cfg = WCLabDynaCfg.load(forExptDirectory: dir)
+        let cfg = await Task.detached(priority: .userInitiated) {
+            WCLabDynaCfg.load(forExptDirectory: dir)
+        }.value
         await MainActor.run { self.dynaCfg = cfg }
     }
 

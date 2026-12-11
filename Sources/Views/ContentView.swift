@@ -83,7 +83,7 @@ struct ContentView: View {
         .fullScreenCover(isPresented: Binding(
             get: { shouldShowGuide },
             set: { if !$0 { guideShown = true } }
-        )) {
+        ), onDismiss: startIfNeeded) {
             OnboardingView { guideShown = true }
         }
         .sheet(item: $shareItem) { ShareSheet(url: $0.url) }
@@ -95,23 +95,25 @@ struct ContentView: View {
         } message: {
             Text(store.message ?? "")
         }
-        .task {
-            guard !didStart else { return }
-            didStart = true
-            #if targetEnvironment(simulator)
-            let args = ProcessInfo.processInfo.arguments
-            if let idx = args.firstIndex(of: "--preview-tab"), args.indices.contains(idx + 1),
-               let tab = Int(args[idx + 1]) {
-                selectedTab = tab
-            }
-            if args.contains("--preview-demo") {
-                store.loadSimulatorPreviewData()
-                return
-            }
-            #endif
-            store.bootstrapEnvironment(showError: false)
-            store.syncCatalog()
+        .task { startIfNeeded() }
+    }
+
+    private func startIfNeeded() {
+        guard !didStart, !shouldShowGuide else { return }
+        didStart = true
+        #if targetEnvironment(simulator)
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--preview-tab"), args.indices.contains(idx + 1),
+           let tab = Int(args[idx + 1]) {
+            selectedTab = tab
         }
+        if args.contains("--preview-demo") {
+            store.loadSimulatorPreviewData()
+            return
+        }
+        #endif
+        store.bootstrapEnvironment(showError: false)
+        store.syncCatalog()
     }
 
     /// 首次启动弹安装引导；模拟器预览流程不弹。
@@ -143,21 +145,23 @@ struct ContentView: View {
                     }
                 } else {
                     pickerRow("微信容器", value: currentContainerBundleID) { picker = .container }
+                        .disabled(store.isBusy)
                 }
                 if store.accounts.isEmpty {
                     LabeledContent("账号", value: "未定位")
                 } else {
                     pickerRow("账号", value: store.accountSelectionLabel) { picker = .account }
+                        .disabled(store.isBusy)
                 }
                 if store.accounts.isEmpty {
-                    TextField("手动指定 mmexpt 目录", text: $manualAccountPath)
+                    TextField("微信容器或 mmexpt 目录", text: $manualAccountPath)
                         .font(.footnote.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("添加这个目录") {
                         store.addManualAccount(manualAccountPath)
                     }
-                    .disabled(manualAccountPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(store.isBusy || manualAccountPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !store.allEntries.isEmpty {
                     LabeledContent("实验键", value: String(store.allEntries.count))
@@ -187,6 +191,7 @@ struct ContentView: View {
                     } label: {
                         Label("缓存已锁定 · 点此解锁", systemImage: "lock.open")
                     }
+                    .disabled(store.isBusy)
                 }
             } footer: {
                 Text("写入前请先彻底退出微信，写入后启动微信生效。\n开启锁定可防止微信把实验表写回，确认功能生效后建议解锁，让微信恢复正常同步。")

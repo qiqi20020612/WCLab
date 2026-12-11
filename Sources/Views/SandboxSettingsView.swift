@@ -50,6 +50,7 @@ struct SandboxSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(store.isBusy || isRunning)
                 }
             } header: {
                 Text("候选")
@@ -66,12 +67,12 @@ struct SandboxSettingsView: View {
                 Button("应用并重新检测") {
                     store.applyAppGroup(customGroup.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
-                .disabled(customGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(store.isBusy || isRunning || customGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("清除手动指定", role: .destructive) {
                     customGroup = ""
                     store.applyAppGroup(nil)
                 }
-                .disabled(store.appGroupOverride == nil)
+                .disabled(store.isBusy || isRunning || store.appGroupOverride == nil)
             } header: {
                 Text("手动指定")
             } footer: {
@@ -80,7 +81,7 @@ struct SandboxSettingsView: View {
 
             Section {
                 Button(isRunning ? "正在自检…" : "运行沙盒自检") { runDiagnostics() }
-                    .disabled(isRunning)
+                    .disabled(isRunning || store.isBusy)
                 if let diagnostics {
                     NavigationLink("查看诊断文本") {
                         DiagnosticsTextView(text: diagnostics)
