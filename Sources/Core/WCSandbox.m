@@ -396,6 +396,7 @@ BOOL WCProcessIsRunning(NSString *name) {
 NSString *WCAppGroupDiagnostics(void) {
     NSMutableString *out = [NSMutableString string];
     [out appendFormat:@"Bundle ID：%@\n", NSBundle.mainBundle.bundleIdentifier ?: @"?"];
+    [out appendFormat:@"构建号：%@\n", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"];
     NSString *override = WCAppGroupOverride();
     [out appendFormat:@"手动指定：%@\n", override ?: @"（无）"];
     [out appendFormat:@"成功过：%@\n", WCLastGoodGroup ?: @"（无）"];
@@ -739,7 +740,7 @@ static BOOL WCPathGone(NSString *path) {
 
 /// 单独定位主微信时，只接受数据容器根目录，避免把安装包或账号子目录当成容器。
 static NSString *WCDataContainerPath(NSString *path) {
-    path = WCNormalizedPath(path).stringByStandardizingPath;
+    path = WCNormalizedPath(path.stringByStandardizingPath);
     if (![path.stringByDeletingLastPathComponent isEqualToString:kAppsRoot]) return nil;
     if (![[NSUUID alloc] initWithUUIDString:path.lastPathComponent]) return nil;
     return path;
@@ -912,7 +913,12 @@ NSArray<WCWeChatApp *> *WCWeChatAppsWithDiagnostics(NSString **diagnostic) {
     NSMutableArray<WCWeChatApp *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
-    NSString *preferred = WCDataContainerPath(WCPreferredContainer());
+    NSString *saved = WCPreferredContainer();
+    NSString *preferred = WCDataContainerPath(saved);
+    if (saved.length && !preferred.length) {
+        [log appendFormat:@"已保存容器格式无法识别：%@\n", saved];
+        WCSandboxLog(@"已保存容器格式无法识别：%@", saved);
+    }
     if (preferred.length) {
         NSString *method = nil;
         int64_t handle = WCGrantAccess(preferred, &method);

@@ -32,6 +32,34 @@ static int desktopCalls;
 static int databaseCalls;
 static BOOL reportMissing;
 
+// Foundation can resolve an existing /private/var path back to its /var alias.
+@interface ExistingPrivatePath : NSString {
+    NSString *_path;
+}
+- (instancetype)initWithPath:(NSString *)path;
+@end
+@implementation ExistingPrivatePath
+- (instancetype)initWithPath:(NSString *)path {
+    _path = [path copy];
+    return self;
+}
+- (NSUInteger)length {
+    return _path.length;
+}
+- (unichar)characterAtIndex:(NSUInteger)index {
+    return [_path characterAtIndex:index];
+}
+- (void)getCharacters:(unichar *)buffer range:(NSRange)range {
+    [_path getCharacters:buffer range:range];
+}
+- (NSString *)stringByStandardizingPath {
+    return [_path substringFromIndex:8];
+}
+- (id)copyWithZone:(NSZone *)zone {
+    return self;
+}
+@end
+
 @interface FakeProxy : NSObject
 @property NSString *bundleIdentifier;
 @property NSString *localizedName;
@@ -264,6 +292,21 @@ int main(void) {
         apps = WCWeChatAppsWithDiagnostics(&diagnostic);
         check(apps.count == 1 && [diagnostic containsString:@"LaunchServices"] && [diagnostic containsString:@"只读容器查询 class 2"],
               "diagnostics include the container-discovery attempts");
+
+        reset();
+        FakeProxy *existingProxy = proxy(@"com.tencent.xin", mainPath, NO);
+        existingProxy.dataContainerURL = [[ExistingPrivatePath alloc] initWithPath:mainPath];
+        targetedProxies = @{@"com.tencent.xin": existingProxy};
+        apps = WCWeChatApps();
+        check(apps.count == 1 && [((WCWeChatApp *)apps.firstObject).containerPath isEqual:mainPath],
+              "a real /private/var alias remains a valid container after Foundation standardization");
+
+        reset();
+        directAccessPath = mainPath;
+        WCSetPreferredContainer([[ExistingPrivatePath alloc] initWithPath:mainPath]);
+        apps = WCWeChatApps();
+        check(apps.count == 1 && [((WCWeChatApp *)apps.firstObject).containerPath isEqual:mainPath] && queryCreates == 0 && databaseCalls == 0,
+              "a saved container survives Foundation resolving its /private/var alias");
 
         printf("Failures: %d\n", failures);
         return failures ? 1 : 0;

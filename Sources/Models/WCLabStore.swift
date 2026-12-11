@@ -288,7 +288,8 @@ final class WCLabStore: ObservableObject {
                 self.cacheLocked = environment.cacheLocked
                 if let hs = environment.hotStatus { self.applyHotUpdate(hs) }
                 if canGrant, let container { self.defaults.set(container, forKey: self.kContainerPath) }
-                self.appendLog("环境检测 v\(self.appVersion)：\(self.sandboxStatusText)，微信容器\(container == nil ? "未定位" : "已定位")，找到 \(self.accounts.count) 个账号目录")
+                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+                self.appendLog("环境检测 v\(self.appVersion)（构建 \(build)）：\(self.sandboxStatusText)，微信容器\(container == nil ? "未定位" : "已定位")，找到 \(self.accounts.count) 个账号目录")
                 for app in environment.apps {
                     self.appendLog("微信：\(app.bundleID.isEmpty ? "Bundle ID 未知" : app.bundleID) → \(app.uuid)")
                 }
