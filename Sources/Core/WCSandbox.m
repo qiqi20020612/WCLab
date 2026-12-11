@@ -16,9 +16,11 @@
 #import "worse_query.h"
 
 #include <dlfcn.h>
+#include <xpc/xpc.h>
 #include <objc/message.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/fsgetpath.h>
 #include <sys/sysctl.h>
 #include <dirent.h>
 #include <string.h>
@@ -413,22 +415,17 @@ NSString *WCAppGroupDiagnostics(void) {
     }
 
     NSMutableArray<NSString *> *attempts = [NSMutableArray array];
-    int64_t handle = WCGrantAccessVerbose(@"/private/var/mobile/Library", attempts);
-    if (handle >= 0) WCReleaseAccess(handle);
-    [out appendFormat:@"\n授权 /private/var/mobile/Library：%@\n", handle >= 0 ? @"成功" : @"失败"];
-    for (NSString *line in attempts) [out appendFormat:@"  %@\n", line];
-
-    [attempts removeAllObjects];
-    NSString *container = nil;
-    handle = -1;
     NSString *probe = WCPreferredContainer();
-    if (probe) {
-        handle = WCGrantAccessVerbose(probe, attempts);
-        container = probe;
+    if (!probe.length) probe = WCWeChatApps().firstObject.containerPath;
+    [out appendFormat:@"\n微信容器：%@\n", probe ?: @"未定位"];
+    if (probe.length) {
+        int64_t handle = WCGrantAccessVerbose(probe, attempts);
+        [out appendFormat:@"微信容器授权：%@\n", handle >= 0 ? @"成功" : @"失败"];
+        for (NSString *line in attempts) [out appendFormat:@"  %@\n", line];
+        if (handle >= 0) WCReleaseAccess(handle);
+    } else {
+        [out appendString:@"微信容器授权：未执行，请先定位微信数据容器。\n"];
     }
-    [out appendFormat:@"\n微信容器：%@\n", container ?: @"未定位"];
-    for (NSString *line in attempts) [out appendFormat:@"  %@\n", line];
-    if (handle >= 0) WCReleaseAccess(handle);
 
     NSFileManager *files = NSFileManager.defaultManager;
     for (NSString *group in WCUsableAppGroups()) {
@@ -734,6 +731,109 @@ static BOOL WCPathGone(NSString *path) {
     return path.length && lstat(path.fileSystemRepresentation, &info) != 0 && errno == ENOENT;
 }
 
+/// 单独定位主微信时，只接受数据容器根目录，避免把安装包或账号子目录当成容器。
+static NSString *WCDataContainerPath(NSString *path) {
+    path = WCNormalizedPath(path).stringByStandardizingPath;
+    if (![path.stringByDeletingLastPathComponent isEqualToString:kAppsRoot]) return nil;
+    if (![[NSUUID alloc] initWithUUIDString:path.lastPathComponent]) return nil;
+    return path;
+}
+
+/// 恢复 1.0.0 的按主微信 Bundle ID 定位。它不依赖枚举全部 App 的权限。
+static NSString *WCMainWeChatDataContainer(void) {
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL selector = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if (proxyClass && [proxyClass respondsToSelector:selector]) {
+        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, selector, @"com.tencent.xin");
+        for (NSString *name in @[@"dataContainerURL", @"containerURL"]) {
+            NSString *path = WCDataContainerPath(WCProxyString(proxy, name));
+            if (path.length) {
+                WCSandboxLog(@"主微信定点定位（%@）：%@", name, path);
+                return path;
+            }
+        }
+    }
+
+    // 1.0.0 的只读容器查询兜底。metadata-only 标记不会创建新容器。
+    void *manager = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!manager) return nil;
+    typedef void *(*query_create_fn)(void);
+    typedef void (*query_set_class_fn)(void *, uint64_t);
+    typedef void (*query_set_identifiers_fn)(void *, xpc_object_t);
+    typedef void (*query_set_flags_fn)(void *, uint64_t);
+    typedef void *(*query_get_one_fn)(void *);
+    typedef const char *(*object_path_fn)(void *);
+    typedef void (*query_free_fn)(void *);
+    query_create_fn create = (query_create_fn)dlsym(manager, "container_query_create");
+    query_set_class_fn setClass = (query_set_class_fn)dlsym(manager, "container_query_set_class");
+    query_set_identifiers_fn setIdentifiers = (query_set_identifiers_fn)dlsym(manager, "container_query_set_identifiers");
+    query_set_flags_fn setFlags = (query_set_flags_fn)dlsym(manager, "container_query_operation_set_flags");
+    query_get_one_fn getOne = (query_get_one_fn)dlsym(manager, "container_query_get_single_result");
+    object_path_fn getPath = (object_path_fn)dlsym(manager, "container_object_get_path");
+    query_free_fn freeQuery = (query_free_fn)dlsym(manager, "container_query_free");
+    NSString *found = nil;
+    if (create && setClass && setIdentifiers && setFlags && getOne && getPath && freeQuery) {
+        for (uint64_t containerClass = 1; containerClass <= 16 && !found; ++containerClass) {
+            void *query = create();
+            if (!query) continue;
+            setClass(query, containerClass);
+            setIdentifiers(query, xpc_string_create("com.tencent.xin"));
+            setFlags(query, 0x100000000ULL);
+            void *object = getOne(query);
+            const char *raw = object ? getPath(object) : NULL;
+            found = WCDataContainerPath(raw ? [NSString stringWithUTF8String:raw] : nil);
+            freeQuery(query);
+        }
+    }
+    dlclose(manager);
+    if (found.length) WCSandboxLog(@"主微信只读容器查询：%@", found);
+    return found;
+}
+
+/// 1.0.0 的有时限 inode 反查，仅在其它定位方法全部失败时使用。
+static NSString *WCInodeScanWeChatContainer(void) {
+    struct statfs volume;
+    if (statfs(NSHomeDirectory().fileSystemRepresentation, &volume) != 0) return nil;
+    uint64_t top = 0;
+    NSString *probe = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    int fd = open(probe.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        struct stat info;
+        if (fstat(fd, &info) == 0) top = info.st_ino;
+        close(fd);
+        unlink(probe.fileSystemRepresentation);
+    }
+    const uint64_t margin = 262144, fallbackTop = 40000000;
+    uint64_t start = top && top <= UINT64_MAX - margin ? top + margin : fallbackTop;
+    NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+    char path[PATH_MAX];
+    for (uint64_t inode = start; inode >= 16; --inode) {
+        if ((inode & 4095) == 0 && NSProcessInfo.processInfo.systemUptime - began > 20.0) break;
+        if (fsgetpath(path, sizeof(path), &volume.f_fsid, inode) <= 0) continue;
+        if (!strstr(path, "Containers/Data/Application/") || !strstr(path, "com.tencent.xin")) continue;
+        NSArray<NSString *> *parts = [[NSString stringWithUTF8String:path] componentsSeparatedByString:@"/"];
+        NSUInteger index = [parts indexOfObject:@"Application"];
+        if (index == NSNotFound || index + 1 >= parts.count) continue;
+        NSString *container = WCDataContainerPath([kAppsRoot stringByAppendingPathComponent:parts[index + 1]]);
+        if (container.length) {
+            WCSandboxLog(@"主微信 inode 反查：%@", container);
+            return container;
+        }
+    }
+    WCSandboxLog(@"主微信 inode 反查未命中，用时 %.2fs", NSProcessInfo.processInfo.systemUptime - began);
+    return nil;
+}
+
+/// 系统按主微信 ID 返回的路径保留到授权检查，未授权时的 lstat 结果不能确认它已被删除。
+static WCWeChatApp *WCMainWeChatAppForContainer(NSString *container) {
+    if (!container.length) return nil;
+    WCWeChatApp *app = [WCWeChatApp new];
+    app.bundleID = @"com.tencent.xin";
+    app.displayName = @"微信";
+    app.containerPath = container;
+    return app;
+}
+
 /// 能不能直接把这个目录列出来。沙盒里列别的 App 容器根会被拦（返回 nil），
 /// 巨魔越沙盒装包能列全部容器——用它判断走不走直接枚举。
 static BOOL WCCanListDirectly(NSString *dir) {
@@ -747,7 +847,7 @@ static NSString *WCContainerBundleID(NSString *containerPath) {
     return [ident isKindOfClass:NSString.class] ? ident : nil;
 }
 
-/// 依次用 LaunchServices 列举、SpringBoardServices 取 Bundle ID、直接读 LaunchServices 数据库找微信，
+/// 依次枚举 App、定点定位主微信、查询 LaunchServices 数据库，最后做有时限的 inode 反查，
 /// 前一种拿不到才用下一种（不同签名下能用的接口不一样）。
 NSArray<WCWeChatApp *> *WCWeChatApps(void) {
     dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
@@ -833,7 +933,7 @@ NSArray<WCWeChatApp *> *WCWeChatApps(void) {
     WCSandboxLog(@"LaunchServices 列出 %lu 个 App，其中微信 %lu 个", (unsigned long)proxies.count, (unsigned long)result.count);
 
     // 2. 列不出来时用 SpringBoardServices 拿桌面上所有 Bundle ID，再逐个要 proxy。删掉的 App 不在桌面上。
-    if (proxies.count <= 1) {
+    if (!result.count) {
         void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY | RTLD_LOCAL);
         CFArrayRef (*copyIDs)(BOOL, BOOL) = sbs ? (CFArrayRef (*)(BOOL, BOOL))dlsym(sbs, "SBSCopyApplicationDisplayIdentifiers") : NULL;
         NSArray *identifiers = copyIDs ? CFBridgingRelease(copyIDs(NO, NO)) : nil;
@@ -851,11 +951,23 @@ NSArray<WCWeChatApp *> *WCWeChatApps(void) {
                      (unsigned long)(result.count - before));
     }
 
-    // 3. 前两种都拿不到时，直接读 LaunchServices 数据库（GestaltX 的做法）。
+    // 3. 无法枚举 App 时，恢复 1.0.0 对主微信的定点定位。
+    if (!result.count) {
+        WCWeChatApp *mainApp = WCMainWeChatAppForContainer(WCMainWeChatDataContainer());
+        if (mainApp) [result addObject:mainApp];
+    }
+
+    // 4. 前面都拿不到时，直接读 LaunchServices 数据库（GestaltX 的做法）。
     if (!result.count) {
         NSArray<WCLSApp *> *database = WCLaunchServicesApps();
         for (WCLSApp *app in database) add(app.bundleID, app.name, app.container, app.bundlePath, app.bundleName);
         WCSandboxLog(@"LaunchServices 数据库：%lu 个 App，其中微信 %lu 个", (unsigned long)database.count, (unsigned long)result.count);
+    }
+
+    // 5. 数据库也不可读时，保留 1.0.0 的最后一条定位路径。
+    if (!result.count) {
+        WCWeChatApp *mainApp = WCMainWeChatAppForContainer(WCInodeScanWeChatContainer());
+        if (mainApp) [result addObject:mainApp];
     }
 
     [result sortUsingComparator:^NSComparisonResult(WCWeChatApp *a, WCWeChatApp *b) {

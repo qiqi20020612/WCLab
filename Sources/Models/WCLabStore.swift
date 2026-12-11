@@ -278,8 +278,8 @@ final class WCLabStore: ObservableObject {
                     }
                 }
             }
-            if let chosen { WCSetPreferredContainer(chosen.containerPath) }
             let container = chosen?.containerPath
+            WCSetPreferredContainer(container)
 
             // 只对真实容器申请扩展：父目录不是注册容器，containermanagerd 不会签发 token。
             var grantMethod: NSString?
@@ -300,7 +300,7 @@ final class WCLabStore: ObservableObject {
                 self.wechatApps = apps
                 self.selectedContainerPath = chosen?.containerPath ?? container
                 self.sandboxReady = canGrant
-                self.sandboxStatusText = canGrant ? "已连接" : "不可用"
+                self.sandboxStatusText = container == nil ? "微信未定位" : (canGrant ? "已连接" : "授权失败")
                 self.containerPath = container
                 self.accounts = dirs.map(AccountSpace.init(path:))
                 let savedAccount = self.defaults.string(forKey: self.kAccountPath)
@@ -316,11 +316,17 @@ final class WCLabStore: ObservableObject {
                 for app in apps {
                     self.appendLog("微信：\(app.bundleID.isEmpty ? "Bundle ID 未知" : app.bundleID) → \(app.uuid)")
                 }
-                if !canGrant {
+                if container == nil {
+                    self.appendLog("微信容器定位失败，尚未执行微信容器授权检查。")
+                } else if !canGrant {
                     self.appendLog("容器授权失败：\(grantMethod as String? ?? "未知原因")")
                 }
                 if showError && !canGrant {
-                    self.message = "沙盒访问不可用（\(grantMethod as String? ?? "系统不支持或缺少 App Group")）。"
+                    if container == nil {
+                        self.message = "未能定位微信数据容器。请确认已安装并登录微信，再运行 App Group 自检查看定位结果。"
+                    } else {
+                        self.message = "微信容器已定位，但访问授权失败（\(grantMethod as String? ?? "未知原因")）。"
+                    }
                 }
             }
 

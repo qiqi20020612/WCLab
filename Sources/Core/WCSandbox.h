@@ -42,7 +42,7 @@ BOOL WCSetCacheFilesLocked(NSString *dir, BOOL locked);
 BOOL WCCacheFilesLocked(NSString *dir);
 
 /// 完整诊断文本：签名 Group、候选容器、逐组授权结果、微信容器与 Group 缓存状态。
-/// 生成过程中会真的去申请一次扩展，耗时约 1 秒。
+/// 生成过程中会定位微信并申请一次扩展，需在后台执行。
 NSString *WCAppGroupDiagnostics(void);
 
 /// 一个已安装的微信（含多开分身）。
@@ -52,7 +52,7 @@ NSString *WCAppGroupDiagnostics(void);
 @property (nonatomic, copy) NSString *containerPath;
 @end
 
-/// 列出所有微信（含多开）：LaunchServices 列举 → SpringBoardServices → LaunchServices 数据库，逐级兜底；按安装包认，不看 Bundle ID。
+/// 列出所有微信（含多开）。枚举失败时按主微信 Bundle ID 定点查询，再尝试数据库和有时限的 inode 反查。
 NSArray<WCWeChatApp *> *WCWeChatApps(void);
 
 /// 当前选中的微信容器（多开时用于固定操作对象）。

@@ -97,7 +97,7 @@ struct SandboxSettingsView: View {
             } header: {
                 Text("诊断")
             } footer: {
-                Text("自检会分别对系统目录和微信容器申请一次扩展，输出每个 Group、每种 flag 的结果。")
+                Text("自检会尝试定位微信，再对微信数据容器申请扩展，输出每个 Group、每种 flag 的结果。")
             }
         }
         .navigationTitle("App Group")
